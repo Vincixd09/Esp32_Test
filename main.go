@@ -1,32 +1,96 @@
 package main
 
 import (
-	"fmt"
+	"bytes"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
+	"strings"
+	"time"
 )
 
-func botonHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Solo se acepta POST", http.StatusMethodNotAllowed)
-		return
-	}
+type chatMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
 
-	defer r.Body.Close()
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, "Error leyendo el cuerpo", http.StatusBadRequest)
-		return
-	}
+type groqReq struct {
+	Model               string    `json:"model"`
+	Messages            []chatMsg `json:"messages"`
+	MaxCompletionTokens int       `json:"max_completion_tokens"`
+}
 
-	fmt.Printf("Peticion desde %s -> %s\n", r.RemoteAddr, string(body))
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintln(w, "OK")
+type groqResp struct {
+	Choices []struct {
+		Message chatMsg `json:"message"`
+	} `json:"choices"`
 }
 
 func main() {
-	http.HandleFunc("/evento", botonHandler)
-	log.Println("Escuchando en http://0.0.0")
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	apiKey := ""
+	if apiKey == "" {
+		log.Fatal("falta la variable de entorno GROQ_API_KEY")
+	}
+
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	http.HandleFunc("/preguntar", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "usar POST", http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		prompt := strings.TrimSpace(string(body))
+		if prompt == "" {
+			http.Error(w, "prompt vacio", http.StatusBadRequest)
+			return
+		}
+
+		payload, _ := json.Marshal(groqReq{
+			Model: "openai/gpt-oss-20b",
+			Messages: []chatMsg{
+				{Role: "system", Content: "Responde siempre en español y en una sola frase corta."},
+				{Role: "user", Content: prompt},
+			},
+			MaxCompletionTokens: 256,
+		})
+
+		req, err := http.NewRequest(http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(payload))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			http.Error(w, string(errBody), resp.StatusCode)
+			return
+		}
+
+		var out groqResp
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Choices) == 0 {
+			http.Error(w, "respuesta invalida de Groq", http.StatusBadGateway)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(strings.TrimSpace(out.Choices[0].Message.Content)))
+	})
+
+	log.Println("Puente Groq escuchando en :8080")
+	log.Fatal(http.ListenAndServe("0.0.0.0:8080", nil))
 }
